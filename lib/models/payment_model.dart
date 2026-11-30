@@ -1,4 +1,3 @@
-
 class PaymentModel {
   final int? pembayaranId;
   final int? transaksiId;
@@ -7,6 +6,13 @@ class PaymentModel {
   final String? buktiPembayaran;
   final DateTime? tanggalBayar;
 
+  // Metadata Midtrans hanya dibaca dari server.
+  final String? midtransOrderId;
+  final String? midtransRedirectUrl;
+  final String? midtransStatus;
+  final String? midtransPaymentType;
+  final DateTime? midtransPaidAt;
+
   const PaymentModel({
     this.pembayaranId,
     this.transaksiId,
@@ -14,48 +20,47 @@ class PaymentModel {
     this.statusPembayaran = 'Belum_Bayar',
     this.buktiPembayaran,
     this.tanggalBayar,
+    this.midtransOrderId,
+    this.midtransRedirectUrl,
+    this.midtransStatus,
+    this.midtransPaymentType,
+    this.midtransPaidAt,
   });
 
-  // ==================== FROM JSON ====================
-  factory PaymentModel.fromJson(
-    Map<String, dynamic> json,
-  ) {
+  factory PaymentModel.fromJson(Map<String, dynamic> json) {
     return PaymentModel(
-      pembayaranId:
-          (json['pembayaran_id'] as num?)?.toInt(),
-      transaksiId:
-          (json['transaksi_id'] as num?)?.toInt(),
-      metodePembayaran:
-          json['metode_pembayaran'] as String,
-      statusPembayaran:
-          json['status_pembayaran'] as String? ??
-              'Belum_Bayar',
-      buktiPembayaran:
-          json['bukti_pembayaran'] as String?,
-      tanggalBayar:
-          json['tanggal_bayar'] != null
-              ? DateTime.parse(
-                  json['tanggal_bayar'] as String,
-                )
-              : null,
+      pembayaranId: (json['pembayaran_id'] as num?)?.toInt(),
+      transaksiId: (json['transaksi_id'] as num?)?.toInt(),
+      metodePembayaran: json['metode_pembayaran'] as String,
+      statusPembayaran: json['status_pembayaran'] as String? ?? 'Belum_Bayar',
+      buktiPembayaran: json['bukti_pembayaran'] as String?,
+      tanggalBayar: _parseDate(json['tanggal_bayar']),
+      midtransOrderId: json['midtrans_order_id'] as String?,
+      midtransRedirectUrl: json['midtrans_redirect_url'] as String?,
+      midtransStatus: json['midtrans_status'] as String?,
+      midtransPaymentType: json['midtrans_payment_type'] as String?,
+      midtransPaidAt: _parseDate(json['midtrans_paid_at']),
     );
   }
 
-  // ==================== TO JSON ====================
+  static DateTime? _parseDate(dynamic value) {
+    if (value == null) return null;
+    return DateTime.tryParse(value.toString());
+  }
+
+  // Jangan memasukkan field midtrans_* ke payload insert/update dari klien.
+  // Field tersebut dikelola hanya oleh Edge Function dan webhook.
   Map<String, dynamic> toJson() {
     return {
-      if (transaksiId != null)
-        'transaksi_id': transaksiId,
+      if (transaksiId != null) 'transaksi_id': transaksiId,
       'metode_pembayaran': metodePembayaran,
       'status_pembayaran': statusPembayaran,
       'bukti_pembayaran': buktiPembayaran,
       if (tanggalBayar != null)
-        'tanggal_bayar':
-            tanggalBayar!.toIso8601String(),
+        'tanggal_bayar': tanggalBayar!.toIso8601String(),
     };
   }
 
-  // ==================== COPY WITH ====================
   PaymentModel copyWith({
     int? pembayaranId,
     int? transaksiId,
@@ -63,20 +68,24 @@ class PaymentModel {
     String? statusPembayaran,
     String? buktiPembayaran,
     DateTime? tanggalBayar,
+    String? midtransOrderId,
+    String? midtransRedirectUrl,
+    String? midtransStatus,
+    String? midtransPaymentType,
+    DateTime? midtransPaidAt,
   }) {
     return PaymentModel(
-      pembayaranId:
-          pembayaranId ?? this.pembayaranId,
-      transaksiId:
-          transaksiId ?? this.transaksiId,
-      metodePembayaran:
-          metodePembayaran ?? this.metodePembayaran,
-      statusPembayaran:
-          statusPembayaran ?? this.statusPembayaran,
-      buktiPembayaran:
-          buktiPembayaran ?? this.buktiPembayaran,
-      tanggalBayar:
-          tanggalBayar ?? this.tanggalBayar,
+      pembayaranId: pembayaranId ?? this.pembayaranId,
+      transaksiId: transaksiId ?? this.transaksiId,
+      metodePembayaran: metodePembayaran ?? this.metodePembayaran,
+      statusPembayaran: statusPembayaran ?? this.statusPembayaran,
+      buktiPembayaran: buktiPembayaran ?? this.buktiPembayaran,
+      tanggalBayar: tanggalBayar ?? this.tanggalBayar,
+      midtransOrderId: midtransOrderId ?? this.midtransOrderId,
+      midtransRedirectUrl: midtransRedirectUrl ?? this.midtransRedirectUrl,
+      midtransStatus: midtransStatus ?? this.midtransStatus,
+      midtransPaymentType: midtransPaymentType ?? this.midtransPaymentType,
+      midtransPaidAt: midtransPaidAt ?? this.midtransPaidAt,
     );
   }
 }

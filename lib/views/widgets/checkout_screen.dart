@@ -1,12 +1,16 @@
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
 
-import '../../models/transaction_detail_model.dart';
-import '../../models/transaction_model.dart';
 import '../../services/cart_service.dart';
-import '../../services/payment_service.dart';
-import '../../services/transaction_service.dart';
 
+/// Checkout BookCycle.
+///
+/// Pembuatan transaksi, detail transaksi, pembayaran, dan reservasi dilakukan
+/// oleh Edge Function `create-checkout` melalui RPC PostgreSQL
+/// `buat_checkout_bereservasi`. Flutter tidak melakukan INSERT langsung
+/// ke tabel transaksi, detail_transaksi, pembayaran, atau reservasi_buku.
 class CheckoutScreen extends StatefulWidget {
   final List<Map<String, dynamic>> cartItems;
   final double totalPrice;
@@ -28,23 +32,35 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   final _formKey = GlobalKey<FormState>();
   final _addressController = TextEditingController();
-  final _transactionService = TransactionService();
-  final _paymentService = PaymentService();
   final _cartService = CartService();
 
   String _selectedPayment = 'Transfer_Bank';
   bool _isProcessing = false;
   int _currentStep = 0;
 
+  // Menahan ID transaksi selama halaman checkout masih terbuka.
+  // Jika sesi Midtrans gagal dibuka, pengguna dapat melanjutkan transaksi
+  // yang sama tanpa membuat transaksi baru.
+  int? _createdTransactionId;
+  bool _orderPrepared = false;
+  String _paymentStatus = 'Belum_Bayar';
+
+  // Jika request checkout terputus sebelum respons dapat dipastikan,
+  // jangan izinkan pengiriman checkout kedua dari halaman ini.
+  // Pengguna harus memeriksa Riwayat Pesanan terlebih dahulu.
+  bool _checkoutOutcomeUnknown = false;
+
+  bool get _isOnlinePayment => _selectedPayment != 'COD';
+
   final List<Map<String, dynamic>> _paymentMethods = [
     {
       'id': 'Transfer_Bank',
-      'name': 'Transfer Bank',
+      'name': 'Transfer Bank (Midtrans)',
       'icon': Icons.account_balance,
     },
     {
       'id': 'E-Wallet',
-      'name': 'E-Wallet (OVO, DANA, GoPay)',
+      'name': 'E-Wallet (GoPay / ShopeePay)',
       'icon': Icons.account_balance_wallet,
     },
     {
@@ -61,15 +77,29 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   int _toInt(dynamic value, String fieldName) {
-    if (value is num) return value.toInt();
+    if (value is int) return value;
+
+    if (value is num &&
+        value.isFinite &&
+        value == value.toInt()) {
+      return value.toInt();
+    }
+
+    if (value is String) {
+      final parsed = int.tryParse(value);
+      if (parsed != null) return parsed;
+    }
+
     throw Exception('Data $fieldName tidak valid');
   }
 
   Map<String, dynamic> _getBook(Map<String, dynamic> item) {
     final rawBook = item['books'] ?? item['book'];
+
     if (rawBook is! Map) {
-      throw Exception('Data buku dalam pesanan tidak ditemukan');
+      throw Exception('Data buku dalam keranjang tidak ditemukan');
     }
+
     return Map<String, dynamic>.from(rawBook);
   }
 
@@ -77,117 +107,400 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     return _toInt(book['buku_id'] ?? book['id'], 'ID buku');
   }
 
-  int _getSellerId(Map<String, dynamic> book) {
-    return _toInt(book['user_id'], 'ID penjual');
-  }
-
   int _getBookPrice(Map<String, dynamic> book) {
     return _toInt(book['price'] ?? book['harga'], 'harga buku');
   }
 
   int _getQuantity(Map<String, dynamic> item) {
-    return _toInt(item['quantity'] ?? item['jumlah'] ?? 1, 'jumlah buku');
+    return _toInt(
+      item['quantity'] ?? item['jumlah'] ?? 1,
+      'jumlah buku',
+    );
+  }
+
+  /// Validasi awal di Flutter.
+  ///
+  /// Validasi kepemilikan, ketersediaan, harga resmi, reservasi, dan total
+  /// tetap wajib dilakukan oleh RPC/backend. Flutter hanya mengirim ID buku.
+  List<int> _buildBookIds() {
+    if (widget.cartItems.isEmpty) {
+      throw Exception('Tidak ada buku yang akan dibeli');
+    }
+
+    if (widget.cartItems.length > 20) {
+      throw Exception('Maksimal 20 buku dalam satu pesanan');
+    }
+
+    final bookIds = <int>[];
+    final usedBookIds = <int>{};
+
+    for (final item in widget.cartItems) {
+      final book = _getBook(item);
+      final bookId = _getBookId(book);
+      final quantity = _getQuantity(item);
+
+      if (bookId <= 0) {
+        throw Exception('ID buku tidak valid');
+      }
+
+      if (quantity != 1) {
+        throw Exception(
+          'Satu listing buku bekas hanya dapat dibeli 1 eksemplar',
+        );
+      }
+
+      if (!usedBookIds.add(bookId)) {
+        throw Exception('Buku yang sama muncul lebih dari sekali');
+      }
+
+      bookIds.add(bookId);
+    }
+
+    return bookIds;
+  }
+
+  Future<void> _cleanCartAfterOrder() async {
+    if (widget.isBuyNow) return;
+
+    for (final item in widget.cartItems) {
+      final cartId = item['keranjang_id'] ?? item['id'];
+
+      if (cartId is num) {
+        try {
+          await _cartService.removeFromCart(cartId.toInt());
+        } catch (error) {
+          // Kegagalan membersihkan keranjang tidak membatalkan pesanan.
+          debugPrint('Gagal membersihkan keranjang: $error');
+        }
+      }
+    }
   }
 
   Future<void> _processOrder() async {
-    if (!_formKey.currentState!.validate()) return;
-    if (widget.cartItems.isEmpty) {
-      _showError('Tidak ada buku yang akan dibeli');
+    if (_isProcessing) return;
+
+    // Jika hasil request sebelumnya tidak diketahui, jangan membuat pesanan
+    // baru secara membabi buta. Periksa Riwayat Pesanan terlebih dahulu.
+    if (_checkoutOutcomeUnknown) {
+      _showError(
+        'Hasil checkout sebelumnya belum dapat dipastikan. '
+        'Periksa Riwayat Pesanan sebelum mencoba checkout kembali.',
+      );
+      return;
+    }
+
+    // Jika transaksi sudah dibuat, lanjutkan transaksi yang sama.
+    if (_createdTransactionId != null) {
+      if (!_orderPrepared) {
+        _showError(
+          'Pesanan #$_createdTransactionId sudah tercatat tetapi '
+          'belum lengkap. Periksa Riwayat Pesanan.',
+        );
+        return;
+      }
+
+      if (_paymentStatus == 'Lunas') {
+        Navigator.of(context).pop(true);
+        return;
+      }
+
+      if (_paymentStatus == 'Gagal') {
+        _showError(
+          'Pembayaran tercatat gagal. Periksa Riwayat Pesanan '
+          'sebelum mengambil tindakan berikutnya.',
+        );
+        return;
+      }
+
+      if (_isOnlinePayment) {
+        await _openMidtrans(_createdTransactionId!);
+      } else {
+        await _showSuccessDialog(_createdTransactionId!);
+      }
+
+      return;
+    }
+
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+
+    List<int> bookIds;
+
+    try {
+      bookIds = _buildBookIds();
+    } catch (error) {
+      _showError('Pesanan tidak valid: $error');
+      return;
+    }
+
+    if (Supabase.instance.client.auth.currentSession == null) {
+      _showError('Silakan login terlebih dahulu');
       return;
     }
 
     setState(() => _isProcessing = true);
 
-    TransactionModel? createdTransaction;
+    int? newTransactionId;
+    bool orderCreated = false;
 
     try {
-      final bookIds = <int>[];
-      for (final item in widget.cartItems) {
-        bookIds.add(_getBookId(_getBook(item)));
-      }
+      // 1. Panggil Edge Function.
+      // Edge Function mengambil identitas dari JWT dan memanggil RPC
+      // buat_checkout_bereservasi menggunakan service/admin client.
+      dynamic response;
 
-      // Periksa ulang ketersediaan buku sebelum membuat transaksi.
-      await _transactionService.validatePurchasableBooks(
-        bookIds: bookIds,
-      );
-
-      final transaction = await _transactionService.createTransaction(
-        TransactionModel(
-          totalHarga: widget.totalPrice.round(),
-          status: 'Menunggu',
-          alamatPengiriman: _addressController.text.trim(),
-          metodePembayaran: _selectedPayment,
-        ),
-      );
-      createdTransaction = transaction;
-
-      final transactionId = transaction.transaksiId;
-      if (transactionId == null) {
-        throw Exception('ID transaksi tidak diterima dari server');
-      }
-
-      final details = widget.cartItems.map((item) {
-        final book = _getBook(item);
-        return TransactionDetailModel(
-          transaksiId: transactionId,
-          bukuId: _getBookId(book),
-          penjualId: _getSellerId(book),
-          jumlah: _getQuantity(item),
-          harga: _getBookPrice(book),
+      try {
+        response = await Supabase.instance.client.functions.invoke(
+          'create-checkout',
+          body: {
+            'buku_ids': bookIds,
+            'alamat_pengiriman': _addressController.text.trim(),
+            'metode_pembayaran': _selectedPayment,
+          },
         );
-      }).toList();
-
-      await _transactionService.createTransactionDetails(
-        transaksiId: transactionId,
-        details: details,
-      );
-
-      await _paymentService.createPendingPayment(
-        transaksiId: transactionId,
-        metodePembayaran: _selectedPayment,
-      );
-
-      // Pembelian langsung tidak boleh menghapus isi keranjang.
-      // Kegagalan pembersihan keranjang tidak membatalkan pesanan yang
-      // sudah berhasil dibuat dan memiliki detail serta data pembayaran.
-      if (!widget.isBuyNow) {
-        for (final item in widget.cartItems) {
-          final cartId = item['keranjang_id'] ?? item['id'];
-          if (cartId is num) {
-            try {
-              await _cartService.removeFromCart(cartId.toInt());
-            } catch (cleanupError) {
-              debugPrint('Gagal membersihkan item keranjang: $cleanupError');
-            }
-          }
+      } catch (error) {
+        // Koneksi dapat terputus setelah server berhasil melakukan commit.
+        // Karena itu, hasilnya dianggap belum diketahui sampai riwayat
+        // pesanan diperiksa.
+        if (mounted) {
+          setState(() => _checkoutOutcomeUnknown = true);
         }
+
+        throw Exception(
+          'Tidak dapat memastikan hasil checkout. '
+          'Periksa Riwayat Pesanan sebelum mencoba lagi. Detail: $error',
+        );
       }
 
-      if (!mounted) return;
-      setState(() => _currentStep = 2);
-      await _showSuccessDialog(transactionId);
-    } catch (e) {
-      // Jika transaksi utama sudah terbentuk tetapi detail/pembayaran gagal,
-      // tandai transaksi sebagai dibatalkan agar tidak dianggap pesanan aktif.
-      if (createdTransaction?.transaksiId != null) {
-        try {
-          await _transactionService.cancelTransaction(
-            createdTransaction!.transaksiId!,
-          );
-        } catch (cancelError) {
-          debugPrint('Gagal membatalkan transaksi parsial: $cancelError');
+      // 2. Validasi struktur respons.
+      if (response.data is! Map) {
+        if (mounted) {
+          setState(() => _checkoutOutcomeUnknown = true);
         }
+        throw Exception('Respons create-checkout tidak valid');
+      }
+
+      final data = Map<String, dynamic>.from(response.data as Map);
+
+      if (data['success'] != true) {
+        throw Exception(
+          data['message']?.toString() ??
+              'Backend gagal membuat pesanan',
+        );
+      }
+
+      // 3. Ambil ID transaksi dari respons Edge Function.
+      final rawTransactionId = data['transaksi_id'];
+      int? transactionId;
+
+      if (rawTransactionId is num &&
+          rawTransactionId.isFinite &&
+          rawTransactionId == rawTransactionId.toInt()) {
+        transactionId = rawTransactionId.toInt();
+      } else if (rawTransactionId is String) {
+        transactionId = int.tryParse(rawTransactionId);
+      }
+
+      if (transactionId == null || transactionId <= 0) {
+        if (mounted) {
+          setState(() => _checkoutOutcomeUnknown = true);
+        }
+        throw Exception(
+          'ID transaksi tidak ditemukan pada respons backend. '
+          'Periksa Riwayat Pesanan.',
+        );
+      }
+
+      newTransactionId = transactionId;
+      orderCreated = true;
+
+      if (mounted) {
+        setState(() {
+          _createdTransactionId = transactionId;
+          _orderPrepared = true;
+          _paymentStatus = 'Belum_Bayar';
+          _currentStep = _isOnlinePayment ? 1 : 2;
+        });
+      }
+
+      // 4. Hapus item keranjang setelah backend mengonfirmasi pesanan dibuat.
+      await _cleanCartAfterOrder();
+
+      debugPrint(
+        'Checkout berhasil. transaksi_id: $transactionId, '
+        'metode: $_selectedPayment',
+      );
+    } catch (error) {
+      debugPrint('Checkout BookCycle gagal: $error');
+
+      if (mounted) {
+        _showError('Gagal memproses pesanan: $error');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+      }
+    }
+
+    if (!mounted || !orderCreated || newTransactionId == null) return;
+
+    // 5. Lanjutkan sesuai metode pembayaran.
+    if (_isOnlinePayment) {
+      await _openMidtrans(newTransactionId);
+    } else {
+      await _showSuccessDialog(newTransactionId);
+    }
+  }
+
+  /// Membuat atau menggunakan kembali Snap URL untuk transaksi yang sama.
+  Future<void> _openMidtrans(int transactionId) async {
+    if (_isProcessing || !mounted) return;
+
+    setState(() => _isProcessing = true);
+
+    try {
+      if (Supabase.instance.client.auth.currentSession == null) {
+        throw Exception('Silakan login terlebih dahulu');
+      }
+
+      final response = await Supabase.instance.client.functions.invoke(
+        'create-midtrans-payment',
+        body: {
+          'transaksi_id': transactionId,
+        },
+      );
+
+      if (response.data is! Map) {
+        throw Exception('Respons backend pembayaran tidak valid');
+      }
+
+      final data = Map<String, dynamic>.from(response.data as Map);
+
+      if (data['success'] != true) {
+        throw Exception(
+          data['message']?.toString() ??
+              'Gagal membuat sesi pembayaran',
+        );
+      }
+
+      final redirectUrl = data['redirect_url'];
+
+      if (redirectUrl is! String || redirectUrl.isEmpty) {
+        throw Exception('URL pembayaran tidak ditemukan');
+      }
+
+      final uri = Uri.tryParse(redirectUrl);
+
+      if (uri == null ||
+          uri.scheme != 'https' ||
+          uri.host != 'app.sandbox.midtrans.com') {
+        throw Exception(
+          'URL pembayaran bukan URL Midtrans Sandbox yang valid',
+        );
+      }
+
+      final opened = await launchUrl(
+        uri,
+        mode: LaunchMode.externalApplication,
+      );
+
+      if (!opened) {
+        throw Exception('Browser pembayaran tidak dapat dibuka');
       }
 
       if (mounted) {
-        _showError('Gagal memproses pesanan: $e');
+        _showInfo(
+          'Pesanan #$transactionId tersimpan. Selesaikan pembayaran '
+          'di Midtrans, lalu kembali dan pilih Cek Status Pembayaran.',
+        );
+      }
+    } catch (error) {
+      debugPrint('Midtrans BookCycle error: $error');
+
+      if (mounted) {
+        _showError(
+          'Pesanan #$transactionId tetap tersimpan, tetapi halaman '
+          'pembayaran belum berhasil dibuka. Gunakan Lanjutkan Pembayaran '
+          'untuk mencoba kembali. Detail: $error',
+        );
       }
     } finally {
-      if (mounted) setState(() => _isProcessing = false);
+      if (mounted) {
+        setState(() => _isProcessing = false);
+      }
+    }
+  }
+
+  /// Membaca status pembayaran yang sudah diperbarui backend/webhook.
+  /// Flutter tidak boleh mengubah status menjadi Lunas atau Gagal.
+  Future<void> _checkPaymentStatus() async {
+    final transactionId = _createdTransactionId;
+
+    if (transactionId == null ||
+        !_orderPrepared ||
+        _isProcessing) {
+      return;
+    }
+
+    setState(() => _isProcessing = true);
+
+    try {
+      final payment = await Supabase.instance.client
+          .from('pembayaran')
+          .select('status_pembayaran, midtrans_status')
+          .eq('transaksi_id', transactionId)
+          .maybeSingle();
+
+      if (payment == null) {
+        throw Exception('Catatan pembayaran belum ditemukan');
+      }
+
+      final status =
+          payment['status_pembayaran']?.toString() ?? 'Belum_Bayar';
+
+      if (mounted) {
+        setState(() {
+          _paymentStatus = status;
+          if (status == 'Lunas') {
+            _currentStep = 2;
+          }
+        });
+
+        if (status == 'Lunas') {
+          _showInfo(
+            'Pembayaran #$transactionId sudah Lunas '
+            'dan diverifikasi oleh backend.',
+          );
+        } else if (status == 'Gagal') {
+          _showError(
+            'Pembayaran #$transactionId gagal. '
+            'Periksa Riwayat Pesanan.',
+          );
+        } else {
+          final midtrans =
+              payment['midtrans_status']?.toString() ?? 'belum dibuat';
+
+          _showInfo(
+            'Pembayaran #$transactionId masih $status '
+            '(Midtrans: $midtrans).',
+          );
+        }
+      }
+    } catch (error) {
+      debugPrint('Gagal mengecek pembayaran: $error');
+
+      if (mounted) {
+        _showError('Gagal memeriksa pembayaran: $error');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isProcessing = false);
+      }
     }
   }
 
   Future<void> _showSuccessDialog(int transactionId) async {
+    if (!mounted) return;
+
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
@@ -204,13 +517,20 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 color: primaryGreen,
                 shape: BoxShape.circle,
               ),
-              child: const Icon(Icons.check, color: Colors.white, size: 40),
+              child: const Icon(
+                Icons.check,
+                color: Colors.white,
+                size: 40,
+              ),
             ),
             const SizedBox(height: 16),
             const Text(
               'Pesanan Berhasil Dibuat!',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+              ),
             ),
             const SizedBox(height: 8),
             Text(
@@ -227,17 +547,23 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             ),
             const SizedBox(height: 10),
             const Text(
-              'Status pembayaran: Belum Bayar. Pesanan menunggu proses berikutnya.',
+              'Metode: COD. Pesanan menunggu proses penyerahan '
+              'dan pembayaran.',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 11, color: Colors.grey),
+              style: TextStyle(
+                fontSize: 11,
+                color: Colors.grey,
+              ),
             ),
           ],
         ),
         actions: [
           TextButton(
             onPressed: () {
-              Navigator.pop(dialogContext);
-              Navigator.pop(context, true);
+              Navigator.of(dialogContext).pop();
+              if (mounted) {
+                Navigator.of(context).pop(true);
+              }
             },
             child: const Text(
               'Selesai',
@@ -253,13 +579,55 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
   }
 
   void _showError(String message) {
+    if (!mounted) return;
+
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(message),
         backgroundColor: Colors.red,
-        duration: const Duration(seconds: 5),
+        duration: const Duration(seconds: 7),
       ),
     );
+  }
+
+  void _showInfo(String message) {
+    if (!mounted) return;
+
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: primaryGreen,
+        duration: const Duration(seconds: 6),
+      ),
+    );
+  }
+
+  String get _mainButtonLabel {
+    if (_checkoutOutcomeUnknown) {
+      return 'Periksa Riwayat Pesanan';
+    }
+
+    if (_createdTransactionId == null) {
+      return 'Buat Pesanan';
+    }
+
+    if (!_orderPrepared) {
+      return 'Pesanan Perlu Diperiksa';
+    }
+
+    if (_selectedPayment == 'COD') {
+      return 'Lihat Pesanan #$_createdTransactionId';
+    }
+
+    if (_paymentStatus == 'Lunas') {
+      return 'Selesai';
+    }
+
+    if (_paymentStatus == 'Gagal') {
+      return 'Pembayaran Gagal';
+    }
+
+    return 'Lanjutkan Pembayaran #$_createdTransactionId';
   }
 
   @override
@@ -270,12 +638,20 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         backgroundColor: Colors.white,
         elevation: 1,
         leading: IconButton(
-          icon: const Icon(Icons.arrow_back, color: Colors.black87),
-          onPressed: _isProcessing ? null : () => Navigator.pop(context),
+          icon: const Icon(
+            Icons.arrow_back,
+            color: Colors.black87,
+          ),
+          onPressed: _isProcessing
+              ? null
+              : () => Navigator.of(context).pop(),
         ),
         title: const Text(
           'Checkout',
-          style: TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
+          style: TextStyle(
+            color: Colors.black87,
+            fontWeight: FontWeight.bold,
+          ),
         ),
         centerTitle: true,
       ),
@@ -301,11 +677,16 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                     const SizedBox(height: 24),
                     const Text(
                       'Alamat Pengiriman',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                     const SizedBox(height: 12),
                     TextFormField(
                       controller: _addressController,
+                      enabled: _createdTransactionId == null &&
+                          !_checkoutOutcomeUnknown,
                       maxLines: 3,
                       textCapitalization: TextCapitalization.sentences,
                       decoration: InputDecoration(
@@ -321,37 +702,54 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                           ),
                         ),
                       ),
-                      validator: (value) =>
-                          value == null || value.trim().isEmpty
-                              ? 'Alamat wajib diisi'
-                              : null,
+                      validator: (value) {
+                        if (value == null || value.trim().length < 5) {
+                          return 'Alamat minimal 5 karakter';
+                        }
+                        if (value.length > 2000) {
+                          return 'Alamat maksimal 2000 karakter';
+                        }
+                        return null;
+                      },
                     ),
                     const SizedBox(height: 24),
                     const Text(
                       'Metode Pembayaran',
-                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                     const SizedBox(height: 12),
                     ..._paymentMethods.map((method) {
-                      final isSelected = _selectedPayment == method['id'];
+                      final isSelected =
+                          _selectedPayment == method['id'];
+
                       return Container(
                         margin: const EdgeInsets.only(bottom: 8),
                         decoration: BoxDecoration(
                           color: Colors.white,
                           borderRadius: BorderRadius.circular(12),
                           border: Border.all(
-                            color: isSelected ? primaryGreen : Colors.grey[300]!,
+                            color: isSelected
+                                ? primaryGreen
+                                : Colors.grey[300]!,
                             width: isSelected ? 2 : 1,
                           ),
                         ),
                         child: RadioListTile<String>(
                           value: method['id'] as String,
                           groupValue: _selectedPayment,
-                          onChanged: (value) {
-                            if (value != null) {
-                              setState(() => _selectedPayment = value);
-                            }
-                          },
+                          onChanged: _createdTransactionId != null ||
+                                  _checkoutOutcomeUnknown
+                              ? null
+                              : (value) {
+                                  if (value != null) {
+                                    setState(() {
+                                      _selectedPayment = value;
+                                    });
+                                  }
+                                },
                           activeColor: primaryGreen,
                           title: Text(method['name'] as String),
                           secondary: Icon(
@@ -363,12 +761,58 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                     }),
                     const SizedBox(height: 24),
                     _buildOrderSummary(),
+                    if (_createdTransactionId != null) ...[
+                      const SizedBox(height: 16),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.green.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Text(
+                          'Pesanan #$_createdTransactionId tersimpan. '
+                          'Status pembayaran: $_paymentStatus. '
+                          'Pembayaran dianggap berhasil hanya setelah '
+                          'diverifikasi backend.',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      if (_isOnlinePayment && _orderPrepared) ...[
+                        const SizedBox(height: 12),
+                        SizedBox(
+                          width: double.infinity,
+                          child: OutlinedButton.icon(
+                            onPressed: _checkPaymentStatus,
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Cek Status Pembayaran'),
+                          ),
+                        ),
+                      ],
+                    ],
+                    if (_checkoutOutcomeUnknown) ...[
+                      const SizedBox(height: 16),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: Colors.orange.shade50,
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Text(
+                          'Hasil checkout belum dapat dipastikan. '
+                          'Jangan membuat pesanan baru sebelum memeriksa '
+                          'Riwayat Pesanan.',
+                          style: TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 24),
                     SizedBox(
                       width: double.infinity,
                       height: 50,
                       child: ElevatedButton(
-                        onPressed: _processOrder,
+                        onPressed: _isProcessing ? null : _processOrder,
                         style: ElevatedButton.styleFrom(
                           backgroundColor: primaryGreen,
                           foregroundColor: Colors.white,
@@ -380,7 +824,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                             fontWeight: FontWeight.bold,
                           ),
                         ),
-                        child: const Text('Buat Pesanan'),
+                        child: Text(_mainButtonLabel),
                       ),
                     ),
                   ],
@@ -402,7 +846,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
         children: [
           const Text(
             'Ringkasan Pesanan',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+            ),
           ),
           const Divider(),
           ...widget.cartItems.map((item) {
@@ -416,7 +863,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 children: [
                   Expanded(
                     child: Text(
-                      '${book['title'] ?? book['judul_buku'] ?? 'Buku'} x$quantity',
+                      '${book['title'] ?? book['judul_buku'] ?? 'Buku'} '
+                      'x$quantity',
                       style: const TextStyle(fontSize: 12),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
@@ -440,7 +888,10 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
             children: [
               const Text(
                 'Total',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               Text(
                 'Rp${NumberFormat('#,##0').format(widget.totalPrice)}',
@@ -459,6 +910,7 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
 
   Widget _buildStepIndicator(int step, String label) {
     final isActive = _currentStep >= step - 1;
+
     return Column(
       children: [
         Container(

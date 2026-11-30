@@ -1,5 +1,13 @@
-
 import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import '../../models/payment_model.dart';
+import '../../models/transaction_model.dart';
+import '../../services/payment_service.dart';
+import '../../services/transaction_service.dart';
+import '../../utils/payment_resume_policy.dart';
 
 class OrderHistoryScreen extends StatefulWidget {
   const OrderHistoryScreen({super.key});
@@ -8,69 +16,254 @@ class OrderHistoryScreen extends StatefulWidget {
   State<OrderHistoryScreen> createState() => _OrderHistoryScreenState();
 }
 
-class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
-  static const green = Color(0xFF087F3E);
-  static const blue = Color(0xFF092B8F);
-  static const lightBlue = Color(0xFFEEF5FF);
+class _OrderBookLine {
+  final String title;
+  final String? author;
+  final int quantity;
+  final int price;
 
-  int selectedTab = 0;
+  const _OrderBookLine({
+    required this.title,
+    required this.author,
+    required this.quantity,
+    required this.price,
+  });
+}
 
-  final List<Map<String, dynamic>> orders = [
-    {
-      'title': 'Atomic Habits',
-      'author': 'James Clear',
-      'price': 'Rp75.000',
-      'status': 'Dalam Pengiriman',
-      'type': 'Dibeli',
-      'date': '27 Mei 2024',
-      'icon': Icons.menu_book,
-    },
-    {
-      'title': 'The One Thing',
-      'author': 'Gary Keller',
-      'price': 'Rp65.000',
-      'status': 'Selesai',
-      'type': 'Dibeli',
-      'date': '20 Mei 2024',
-      'icon': Icons.book,
-    },
-    {
-      'title': 'Laut Bercerita',
-      'author': 'Leila S. Chudori',
-      'price': 'Rp80.000',
-      'status': 'Selesai',
-      'type': 'Dijual',
-      'date': '18 Mei 2024',
-      'icon': Icons.auto_stories,
-    },
-    {
-      'title': 'Bumi Manusia',
-      'author': 'Pramoedya Ananta Toer',
-      'price': 'Rp60.000',
-      'status': 'Menunggu Konfirmasi',
-      'type': 'Ditukar',
-      'date': '15 Mei 2024',
-      'icon': Icons.menu_book,
-    },
-  ];
+class _OrderEntry {
+  final TransactionModel transaction;
+  final PaymentModel? payment;
+  final List<_OrderBookLine> books;
 
-  final tabs = ['Semua', 'Dibeli', 'Dijual', 'Ditukar'];
+  const _OrderEntry({
+    required this.transaction,
+    required this.payment,
+    required this.books,
+  });
+}
+
+class _OrderHistoryScreenState extends State<OrderHistoryScreen>
+    with WidgetsBindingObserver {
+  static const Color green = Color(0xFF087F3E);
+  static const Color blue = Color(0xFF092B8F);
+  static const Color lightGreen = Color(0xFFEFF8F3);
+
+  final TransactionService _transactionService = TransactionService();
+  final PaymentService _paymentService = PaymentService();
+  final SupabaseClient _supabase = Supabase.instance.client;
+  final NumberFormat _rupiah = NumberFormat.decimalPattern('id_ID');
+  final DateFormat _dateFormat = DateFormat('dd/MM/yyyy HH:mm');
+
+  final List<String> _tabs = ['Semua', 'Dibeli', 'Dijual', 'Ditukar'];
+  int _selectedTab = 0;
+  int? _payingTransactionId;
+  bool _loading = true;
+  String? _error;
+  List<_OrderEntry> _orders = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _loadOrders();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted && !_loading) {
+      _loadOrders();
+    }
+  }
+
+  Future<void> _loadOrders() async {
+    if (!mounted) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      // Service yang sudah ada membatasi transaksi milik akun yang login.
+      final transactions = await _transactionService.getMyTransactions();
+      final payments = await _paymentService.getMyPayments();
+
+      final paymentById = <int, PaymentModel>{};
+      for (final payment in payments) {
+        if (payment.transaksiId != null) {
+          paymentById[payment.transaksiId!] = payment;
+        }
+      }
+
+      final ids = transactions
+          .map((tx) => tx.transaksiId)
+          .whereType<int>()
+          .toList();
+
+      // Ambil detail buku secara batch, bukan satu request per transaksi.
+      final details = <Map<String, dynamic>>[];
+      final bookById = <int, Map<String, dynamic>>{};
+      if (ids.isNotEmpty) {
+        try {
+          final detailRows = await _supabase
+              .from('detail_transaksi')
+              .select('transaksi_id, buku_id, jumlah, harga')
+              .inFilter('transaksi_id', ids);
+          details.addAll(detailRows);
+
+          final bookIds = details
+              .map((row) => (row['buku_id'] as num?)?.toInt())
+              .whereType<int>()
+              .toSet()
+              .toList();
+          if (bookIds.isNotEmpty) {
+            final bookRows = await _supabase
+                .from('buku')
+                .select('buku_id, judul_buku, penulis')
+                .inFilter('buku_id', bookIds);
+            for (final book in bookRows) {
+              final id = (book['buku_id'] as num).toInt();
+              bookById[id] = book;
+            }
+          }
+        } catch (error) {
+          // Riwayat status pembayaran tetap ditampilkan walau metadata
+          // buku tidak bisa diambil (misalnya akibat kebijakan RLS).
+          debugPrint('Riwayat: metadata buku tidak tersedia: $error');
+        }
+      }
+
+      final detailsByTransaction = <int, List<_OrderBookLine>>{};
+      for (final detail in details) {
+        final transactionId = (detail['transaksi_id'] as num).toInt();
+        final bookId = (detail['buku_id'] as num).toInt();
+        final book = bookById[bookId];
+        final author = book?['penulis']?.toString();
+
+        detailsByTransaction.putIfAbsent(transactionId, () => []).add(
+          _OrderBookLine(
+            title: book?['judul_buku']?.toString() ?? 'Buku #$bookId',
+            author: author?.isNotEmpty == true ? author : null,
+            quantity: (detail['jumlah'] as num).toInt(),
+            price: (detail['harga'] as num).toInt(),
+          ),
+        );
+      }
+
+      final entries = transactions.map((tx) {
+        return _OrderEntry(
+          transaction: tx,
+          payment: paymentById[tx.transaksiId],
+          books: detailsByTransaction[tx.transaksiId] ?? const [],
+        );
+      }).toList();
+
+      if (!mounted) return;
+      setState(() {
+        _orders = entries;
+        _loading = false;
+      });
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = error.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  String _money(int amount) => 'Rp${_rupiah.format(amount)}';
+
+  String _statusLabel(_OrderEntry order) {
+    final tx = order.transaction;
+    final pay = order.payment;
+    if (tx.status == 'Dibatalkan') return 'Dibatalkan';
+    if (pay?.statusPembayaran == 'Lunas') return 'Diproses · Lunas';
+    if (tx.status == 'Menunggu' &&
+        tx.metodePembayaran != 'COD' &&
+        pay?.statusPembayaran == 'Belum_Bayar') {
+      return 'Menunggu Pembayaran';
+    }
+    return tx.status;
+  }
+
+  Color _statusColor(_OrderEntry order) {
+    if (order.transaction.status == 'Dibatalkan') return Colors.red.shade700;
+    if (order.payment?.statusPembayaran == 'Lunas') return green;
+    return Colors.orange.shade800;
+  }
+
+  Future<void> _payNow(_OrderEntry order) async {
+    final id = order.transaction.transaksiId;
+    if (id == null || _payingTransactionId != null) return;
+    setState(() => _payingTransactionId = id);
+
+    try {
+      // Baca ulang database, jangan mengandalkan status saat kartu dibuat.
+      final transaction = await _transactionService.getTransactionById(id);
+      final payment = await _paymentService.getPaymentByTransactionId(id);
+      if (transaction == null ||
+          !PaymentResumePolicy.canResume(
+            transaction: transaction,
+            payment: payment,
+          )) {
+        throw StateError(
+          'Pembayaran tidak dapat dilanjutkan. '
+          'Status pesanan mungkin sudah berubah atau URL Snap tidak tersedia.',
+        );
+      }
+
+      final url = PaymentResumePolicy.validSandboxUrl(
+        payment?.midtransRedirectUrl,
+      );
+      if (url == null) {
+        throw StateError('URL Midtrans Sandbox tidak valid');
+      }
+
+      final opened = await launchUrl(
+        url,
+        mode: LaunchMode.externalApplication,
+      );
+      if (!opened) throw StateError('Browser pembayaran gagal dibuka');
+
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Melanjutkan pembayaran transaksi #$id. '
+            'Kembali ke riwayat dan tarik ke bawah untuk memeriksa status.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Tidak bisa melanjutkan pembayaran #$id: $error'),
+          backgroundColor: Colors.red,
+          duration: const Duration(seconds: 6),
+        ),
+      );
+      await _loadOrders();
+    } finally {
+      if (mounted) setState(() => _payingTransactionId = null);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
-    final filteredOrders = selectedTab == 0
-        ? orders
-        : orders.where((order) => order['type'] == tabs[selectedTab]).toList();
-
+    final showPurchases = _selectedTab <= 1;
     return Scaffold(
       backgroundColor: Colors.white,
       appBar: AppBar(
         backgroundColor: Colors.white,
         elevation: 0,
-        leading: IconButton(
-          onPressed: () => Navigator.pop(context),
-          icon: const Icon(Icons.arrow_back, color: blue),
-        ),
+        iconTheme: const IconThemeData(color: blue),
         title: const Text(
           'Riwayat Pesanan',
           style: TextStyle(
@@ -79,6 +272,13 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
             fontWeight: FontWeight.bold,
           ),
         ),
+        actions: [
+          IconButton(
+            tooltip: 'Segarkan riwayat',
+            onPressed: _loading ? null : _loadOrders,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
       ),
       body: Column(
         children: [
@@ -88,42 +288,87 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 15),
             child: Row(
               children: List.generate(
-                tabs.length,
-                (index) => _tabItem(tabs[index], index),
+                _tabs.length,
+                (index) => _tabItem(_tabs[index], index),
               ),
             ),
           ),
           const SizedBox(height: 12),
           Expanded(
-            child: filteredOrders.isEmpty
-                ? const Center(
-                    child: Text(
-                      'Belum ada pesanan.',
-                      style: TextStyle(color: blue),
-                    ),
-                  )
-                : ListView.builder(
-                    padding: const EdgeInsets.fromLTRB(15, 4, 15, 20),
-                    itemCount: filteredOrders.length,
-                    itemBuilder: (context, index) =>
-                        _orderCard(filteredOrders[index]),
-                  ),
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _error != null
+                    ? _errorView()
+                    : !showPurchases
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(24),
+                              child: Text(
+                                'Riwayat ${_tabs[_selectedTab].toLowerCase()} '
+                                'belum dihubungkan ke database. '
+                                'Saat ini tersedia riwayat pembelian.',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(color: blue),
+                              ),
+                            ),
+                          )
+                        : _orders.isEmpty
+                            ? const Center(
+                                child: Text(
+                                  'Belum ada pesanan pembelian.',
+                                  style: TextStyle(color: blue),
+                                ),
+                              )
+                            : RefreshIndicator(
+                                onRefresh: _loadOrders,
+                                child: ListView.builder(
+                                  physics: const AlwaysScrollableScrollPhysics(),
+                                  padding:
+                                      const EdgeInsets.fromLTRB(15, 4, 15, 20),
+                                  itemCount: _orders.length,
+                                  itemBuilder: (context, index) =>
+                                      _orderCard(_orders[index]),
+                                ),
+                              ),
           ),
         ],
       ),
     );
   }
 
-  Widget _tabItem(String title, int index) {
-    final selected = selectedTab == index;
+  Widget _errorView() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.error_outline, color: Colors.red, size: 36),
+            const SizedBox(height: 12),
+            Text(
+              'Gagal memuat riwayat: $_error',
+              textAlign: TextAlign.center,
+            ),
+            const SizedBox(height: 12),
+            ElevatedButton(
+              onPressed: _loadOrders,
+              child: const Text('Coba Lagi'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
+  Widget _tabItem(String title, int index) {
+    final selected = _selectedTab == index;
     return GestureDetector(
-      onTap: () => setState(() => selectedTab = index),
+      onTap: () => setState(() => _selectedTab = index),
       child: Container(
         margin: const EdgeInsets.only(right: 8),
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
         decoration: BoxDecoration(
-          color: selected ? green : const Color(0xFFEFF8F3),
+          color: selected ? green : lightGreen,
           borderRadius: BorderRadius.circular(20),
         ),
         child: Text(
@@ -138,13 +383,20 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
     );
   }
 
-  Widget _orderCard(Map<String, dynamic> order) {
-    final status = order['status'] as String;
-    final statusColor = status == 'Selesai'
-        ? green
-        : status == 'Dalam Pengiriman'
-            ? Colors.orange
-            : const Color(0xFF079CEB);
+  Widget _orderCard(_OrderEntry order) {
+    final tx = order.transaction;
+    final id = tx.transaksiId;
+    final bookTitle = order.books.isEmpty
+        ? 'Pesanan #${id ?? '-'}'
+        : order.books.length == 1
+            ? order.books.first.title
+            : '${order.books.first.title} + ${order.books.length - 1} buku';
+    final author = order.books.isEmpty ? null : order.books.first.author;
+    final color = _statusColor(order);
+    final canPay = PaymentResumePolicy.canResume(
+      transaction: tx,
+      payment: order.payment,
+    );
 
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
@@ -155,6 +407,7 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
         border: Border.all(color: const Color(0xFFE2E8F0)),
       ),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             children: [
@@ -162,14 +415,10 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
                 width: 66,
                 height: 84,
                 decoration: BoxDecoration(
-                  color: const Color(0xFFEFF8F3),
+                  color: lightGreen,
                   borderRadius: BorderRadius.circular(8),
                 ),
-                child: Icon(
-                  order['icon'] as IconData,
-                  color: green,
-                  size: 38,
-                ),
+                child: const Icon(Icons.menu_book, color: green, size: 38),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -177,8 +426,8 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      order['title'] as String,
-                      maxLines: 1,
+                      bookTitle,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
                         color: blue,
@@ -188,132 +437,158 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
                     ),
                     const SizedBox(height: 5),
                     Text(
-                      order['author'] as String,
-                      style: const TextStyle(
-                        color: Colors.grey,
-                        fontSize: 11,
-                      ),
+                      '#${id ?? '-'} · ${author ?? 'Pembelian buku'}',
+                      style: const TextStyle(color: Colors.grey, fontSize: 11),
                     ),
                     const SizedBox(height: 7),
                     Text(
-                      order['price'] as String,
+                      _money(tx.totalHarga),
                       style: const TextStyle(
                         color: green,
                         fontSize: 13,
                         fontWeight: FontWeight.bold,
                       ),
                     ),
-                    const SizedBox(height: 5),
-                    Text(
-                      order['date'] as String,
-                      style: const TextStyle(
-                        color: Color(0xFF8A9AB5),
-                        fontSize: 10,
+                    if (tx.tanggalDibuat != null) ...[
+                      const SizedBox(height: 5),
+                      Text(
+                        _dateFormat.format(tx.tanggalDibuat!.toLocal()),
+                        style: const TextStyle(
+                          color: Color(0xFF8A9AB5),
+                          fontSize: 10,
+                        ),
                       ),
-                    ),
+                    ],
                   ],
                 ),
               ),
-              const Icon(Icons.chevron_right, color: Colors.grey),
             ],
           ),
           const SizedBox(height: 12),
           const Divider(height: 1),
           const SizedBox(height: 10),
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Flexible(
-                child: Row(
-                  children: [
-                    Container(
-                      width: 8,
-                      height: 8,
-                      decoration: BoxDecoration(
-                        color: statusColor,
-                        shape: BoxShape.circle,
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        status,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: statusColor,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  ],
+              Icon(Icons.circle, color: color, size: 9),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  _statusLabel(order),
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
-              const SizedBox(width: 8),
               OutlinedButton(
-                onPressed: () => _showDetail(order),
+                onPressed: () => _showDetails(order),
                 style: OutlinedButton.styleFrom(
                   foregroundColor: green,
                   side: const BorderSide(color: green),
-                  minimumSize: const Size(70, 32),
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                  ),
                 ),
-                child: const Text(
-                  'Detail',
-                  style: TextStyle(fontSize: 11),
-                ),
+                child: const Text('Detail'),
               ),
             ],
           ),
+          if (canPay) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: _payingTransactionId == null
+                    ? () => _payNow(order)
+                    : null,
+                icon: _payingTransactionId == id
+                    ? const SizedBox(
+                        height: 16,
+                        width: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.payment),
+                label: Text(
+                  _payingTransactionId == id
+                      ? 'Memeriksa pembayaran...'
+                      : 'Bayar Sekarang',
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: green,
+                  foregroundColor: Colors.white,
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
   }
 
-  void _showDetail(Map<String, dynamic> order) {
-    showModalBottomSheet(
+  void _showDetails(_OrderEntry order) {
+    final tx = order.transaction;
+    final pay = order.payment;
+
+    showModalBottomSheet<void>(
       context: context,
       backgroundColor: Colors.white,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (context) => Padding(
-        padding: const EdgeInsets.fromLTRB(22, 20, 22, 30),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Center(
-              child: Container(
-                width: 40,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.grey.shade300,
-                  borderRadius: BorderRadius.circular(10),
+      builder: (sheetContext) => SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(22, 20, 22, 30),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text(
+                'Detail Pesanan',
+                style: TextStyle(
+                  color: blue,
+                  fontSize: 19,
+                  fontWeight: FontWeight.bold,
                 ),
               ),
-            ),
-            const SizedBox(height: 20),
-            const Text(
-              'Detail Pesanan',
-              style: TextStyle(
-                color: blue,
-                fontSize: 19,
-                fontWeight: FontWeight.bold,
+              const SizedBox(height: 20),
+              _detailRow('Transaksi', '#${tx.transaksiId ?? '-'}'),
+              _detailRow('Total', _money(tx.totalHarga)),
+              _detailRow('Status pesanan', tx.status),
+              _detailRow('Pembayaran', pay?.statusPembayaran ?? 'Belum tersedia'),
+              _detailRow('Metode', tx.metodePembayaran ?? '-'),
+              if (pay?.midtransStatus != null)
+                _detailRow('Midtrans', pay!.midtransStatus!),
+              if (tx.tanggalDibuat != null)
+                _detailRow(
+                  'Tanggal',
+                  _dateFormat.format(tx.tanggalDibuat!.toLocal()),
+                ),
+              if (order.books.isNotEmpty) ...[
+                const Divider(height: 24),
+                const Text(
+                  'Daftar Buku',
+                  style: TextStyle(color: blue, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 8),
+                for (final book in order.books)
+                  _detailRow(
+                    book.title,
+                    '${book.quantity} × ${_money(book.price)}',
+                  ),
+              ],
+              const SizedBox(height: 16),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(sheetContext);
+                    _loadOrders();
+                  },
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Perbarui Status'),
+                ),
               ),
-            ),
-            const SizedBox(height: 20),
-            _detailRow('Buku', order['title'] as String),
-            _detailRow('Penulis', order['author'] as String),
-            _detailRow('Harga', order['price'] as String),
-            _detailRow('Jenis', order['type'] as String),
-            _detailRow('Tanggal', order['date'] as String),
-            _detailRow('Status', order['status'] as String),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -323,9 +598,10 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen> {
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
-            width: 75,
+            width: 112,
             child: Text(
               label,
               style: const TextStyle(color: Colors.grey, fontSize: 12),
