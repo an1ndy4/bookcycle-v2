@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../models/chat_model.dart';
+import 'local_notification_service.dart';
 import 'supabase_service.dart';
 
 /// Ringkasan satu percakapan untuk ditampilkan pada halaman Chat Inbox.
@@ -265,7 +268,34 @@ class ChatService {
             column: 'penerima_id',
             value: currentUserId,
           ),
-          callback: (_) => onChanged(),
+          callback: (payload) {
+            onChanged();
+
+            if (payload.eventType != PostgresChangeEvent.insert) return;
+
+            final row = payload.newRecord;
+            final senderId = (row['pengirim_id'] as num?)?.toInt();
+            final receiverId = (row['penerima_id'] as num?)?.toInt();
+
+            if (senderId == null ||
+                senderId == currentUserId ||
+                receiverId != currentUserId) {
+              return;
+            }
+
+            final messageId = (row['chat_id'] as num?)?.toInt() ??
+                DateTime.now().microsecondsSinceEpoch;
+            final message = (row['pesan'] as String?)?.trim() ?? '';
+            if (message.isEmpty) return;
+
+            unawaited(
+              LocalNotificationService.instance.notifyChatMessage(
+                messageId: messageId,
+                senderId: senderId,
+                message: message,
+              ),
+            );
+          },
         )
         .subscribe();
 

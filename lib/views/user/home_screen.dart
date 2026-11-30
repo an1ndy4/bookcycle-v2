@@ -1,7 +1,9 @@
 
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../models/app_notification.dart';
 import '../../models/book_model.dart';
+import '../../services/notification_history_service.dart';
 import '../../controllers/auth_controller.dart';
 import '../book/book_detail_screen.dart';
 import '../../controllers/book_controller.dart';
@@ -228,6 +230,37 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Widget _notificationNavigationIcon(int unreadCount) {
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        const Icon(Icons.notifications_none_rounded),
+        if (unreadCount > 0)
+          Positioned(
+            right: -9,
+            top: -7,
+            child: Container(
+              constraints: const BoxConstraints(minWidth: 17, minHeight: 17),
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+              decoration: const BoxDecoration(
+                color: Colors.red,
+                shape: BoxShape.circle,
+              ),
+              alignment: Alignment.center,
+              child: Text(
+                unreadCount > 99 ? '99+' : '$unreadCount',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 8,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -278,8 +311,15 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             label: 'Tambah',
           ),
-          const BottomNavigationBarItem(
-            icon: Icon(Icons.notifications_none_rounded),
+          BottomNavigationBarItem(
+            icon: ValueListenableBuilder<List<AppNotification>>(
+              valueListenable: NotificationHistoryService.instance.notifier,
+              builder: (context, notifications, child) {
+                return _notificationNavigationIcon(
+                  notifications.where((item) => !item.isRead).length,
+                );
+              },
+            ),
             label: 'Notifikasi',
           ),
           const BottomNavigationBarItem(

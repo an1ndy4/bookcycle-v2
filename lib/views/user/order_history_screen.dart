@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -5,13 +7,16 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/payment_model.dart';
 import '../../models/transaction_model.dart';
+import '../../services/local_notification_service.dart';
 import '../../services/payment_service.dart';
 import '../../services/transaction_service.dart';
 import '../../utils/payment_error_message.dart';
 import '../../utils/payment_resume_policy.dart';
 
 class OrderHistoryScreen extends StatefulWidget {
-  const OrderHistoryScreen({super.key});
+  final int? focusTransactionId;
+
+  const OrderHistoryScreen({super.key, this.focusTransactionId});
 
   @override
   State<OrderHistoryScreen> createState() => _OrderHistoryScreenState();
@@ -60,6 +65,8 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
   int? _payingTransactionId;
   bool _loading = true;
   String? _error;
+  bool _focusOpened = false;
+  bool _ordersLoadedOnce = false;
   List<_OrderEntry> _orders = [];
 
   @override
@@ -85,6 +92,13 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
 
   Future<void> _loadOrders() async {
     if (!mounted) return;
+
+    final previousStatuses = <int, String?>{
+      for (final order in _orders)
+        if (order.transaction.transaksiId != null)
+          order.transaction.transaksiId!: order.payment?.statusPembayaran,
+    };
+
     setState(() {
       _loading = true;
       _error = null;
@@ -170,6 +184,30 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
         _orders = entries;
         _loading = false;
       });
+
+      if (_ordersLoadedOnce) {
+        for (final entry in entries) {
+          final id = entry.transaction.transaksiId;
+          final status = entry.payment?.statusPembayaran;
+          if (id == null || status == null) continue;
+          if (previousStatuses[id] == status) continue;
+
+          unawaited(
+            LocalNotificationService.instance.notifyPaymentStatus(id, status),
+          );
+        }
+      }
+      _ordersLoadedOnce = true;
+
+      if (!_focusOpened && widget.focusTransactionId != null) {
+        final focused = entries.where(
+          (entry) => entry.transaction.transaksiId == widget.focusTransactionId,
+        );
+        if (focused.isNotEmpty) {
+          _focusOpened = true;
+          _showDetails(focused.first);
+        }
+      }
     } catch (error) {
       if (!mounted) return;
       setState(() {

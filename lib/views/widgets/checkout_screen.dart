@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -5,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/transaction_model.dart';
 import '../../services/cart_service.dart';
+import '../../services/local_notification_service.dart';
 import '../../services/transaction_service.dart';
 import '../../utils/payment_error_message.dart';
 import '../../utils/payment_resume_policy.dart';
@@ -365,6 +368,10 @@ class _CheckoutScreenState extends State<CheckoutScreen>
         });
       }
 
+      unawaited(
+        LocalNotificationService.instance.notifyOrderCreated(transactionId),
+      );
+
       // 4. Hapus item keranjang setelah backend mengonfirmasi pesanan dibuat.
       await _cleanCartAfterOrder();
 
@@ -441,6 +448,10 @@ class _CheckoutScreenState extends State<CheckoutScreen>
         final currentStatus = current?['status_pembayaran']?.toString();
 
         if (currentStatus == 'Lunas') {
+          unawaited(
+            LocalNotificationService.instance
+                .notifyPaymentStatus(transactionId, 'Lunas'),
+          );
           if (mounted) {
             setState(() {
               _paymentStatus = 'Lunas';
@@ -555,6 +566,13 @@ class _CheckoutScreenState extends State<CheckoutScreen>
           payment['status_pembayaran']?.toString() ?? 'Belum_Bayar';
       final previousStatus = _paymentStatus;
       final statusChanged = previousStatus != status;
+
+      if (statusChanged) {
+        unawaited(
+          LocalNotificationService.instance
+              .notifyPaymentStatus(transactionId, status),
+        );
+      }
 
       if (mounted) {
         setState(() {
