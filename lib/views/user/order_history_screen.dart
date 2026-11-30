@@ -7,6 +7,7 @@ import '../../models/payment_model.dart';
 import '../../models/transaction_model.dart';
 import '../../services/payment_service.dart';
 import '../../services/transaction_service.dart';
+import '../../utils/payment_error_message.dart';
 import '../../utils/payment_resume_policy.dart';
 
 class OrderHistoryScreen extends StatefulWidget {
@@ -75,9 +76,10 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
+  void didChangeAppLifecycleState(AppLifecycleState state) async {
     if (state == AppLifecycleState.resumed && mounted && !_loading) {
-      _loadOrders();
+      await Future<void>.delayed(const Duration(seconds: 2));
+      if (mounted) await _loadOrders();
     }
   }
 
@@ -171,7 +173,10 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
     } catch (error) {
       if (!mounted) return;
       setState(() {
-        _error = error.toString();
+        _error = paymentErrorMessage(
+          error,
+          'Riwayat pesanan tidak dapat dimuat. Periksa koneksi lalu coba lagi.',
+        );
         _loading = false;
       });
     }
@@ -182,19 +187,36 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
   String _statusLabel(_OrderEntry order) {
     final tx = order.transaction;
     final pay = order.payment;
-    if (tx.status == 'Dibatalkan') return 'Dibatalkan';
-    if (pay?.statusPembayaran == 'Lunas') return 'Diproses · Lunas';
-    if (tx.status == 'Menunggu' &&
-        tx.metodePembayaran != 'COD' &&
-        pay?.statusPembayaran == 'Belum_Bayar') {
+    final paymentStatus = pay?.statusPembayaran;
+
+    if (tx.status == 'Dibatalkan') {
+      return paymentStatus == 'Gagal'
+          ? 'Dibatalkan · Pembayaran Gagal'
+          : 'Dibatalkan';
+    }
+    if (paymentStatus == 'Lunas') {
+      return tx.status == 'Diproses' ? 'Diproses · Lunas' : 'Pembayaran Lunas';
+    }
+    if (paymentStatus == 'Menunggu_Verifikasi') {
+      return 'Menunggu Verifikasi Pembayaran';
+    }
+    if (paymentStatus == 'Gagal') return 'Pembayaran Gagal';
+    if (tx.metodePembayaran == 'COD') return 'COD · Menunggu Proses';
+    if (tx.status == 'Menunggu' && paymentStatus == 'Belum_Bayar') {
       return 'Menunggu Pembayaran';
     }
     return tx.status;
   }
 
   Color _statusColor(_OrderEntry order) {
-    if (order.transaction.status == 'Dibatalkan') return Colors.red.shade700;
-    if (order.payment?.statusPembayaran == 'Lunas') return green;
+    final tx = order.transaction;
+    final paymentStatus = order.payment?.statusPembayaran;
+
+    if (tx.status == 'Dibatalkan' || paymentStatus == 'Gagal') {
+      return Colors.red.shade700;
+    }
+    if (paymentStatus == 'Lunas') return green;
+    if (tx.metodePembayaran == 'COD') return blue;
     return Colors.orange.shade800;
   }
 
@@ -204,23 +226,70 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
     setState(() => _payingTransactionId = id);
 
     try {
-      // Baca ulang database, jangan mengandalkan status saat kartu dibuat.
       final transaction = await _transactionService.getTransactionById(id);
       final payment = await _paymentService.getPaymentByTransactionId(id);
-      if (transaction == null ||
-          !PaymentResumePolicy.canResume(
-            transaction: transaction,
-            payment: payment,
-          )) {
-        throw StateError(
-          'Pembayaran tidak dapat dilanjutkan. '
-          'Status pesanan mungkin sudah berubah atau URL Snap tidak tersedia.',
+
+      if (transaction == null || transaction.status != 'Menunggu') {
+        throw StateError('Pesanan tidak lagi menunggu pembayaran');
+      }
+      if (payment?.statusPembayaran == 'Lunas') {
+        await _loadOrders();
+        if (mounted) {
+          _showMessage('Pembayaran transaksi #$id sudah Lunas.');
+        }
+        return;
+      }
+      if (payment?.statusPembayaran == 'Menunggu_Verifikasi') {
+        throw StateError('Pembayaran masih menunggu verifikasi backend');
+      }
+
+      final method = transaction.metodePembayaran;
+      if (method != 'Transfer_Bank' && method != 'E-Wallet') {
+        throw StateError('Metode ini tidak menggunakan Midtrans');
+      }
+
+      Uri? url;
+      if (PaymentResumePolicy.canResume(
+        transaction: transaction,
+        payment: payment,
+      )) {
+        url = PaymentResumePolicy.validSandboxUrl(
+          payment?.midtransRedirectUrl,
+        );
+      } else {
+        final midtransStatus = payment?.midtransStatus;
+        if (midtransStatus == 'expire' || midtransStatus == 'cancel') {
+          throw StateError('Sesi pembayaran sudah berakhir');
+        }
+        if (payment != null &&
+            payment.statusPembayaran != 'Belum_Bayar') {
+          throw StateError('Status pembayaran tidak memungkinkan');
+        }
+
+        final response = await _supabase.functions.invoke(
+          'create-midtrans-payment',
+          body: {'transaksi_id': id},
+        );
+
+        if (response.data is! Map) {
+          throw StateError('Respons pembayaran tidak valid');
+        }
+        final data = Map<String, dynamic>.from(response.data as Map);
+        if (data['success'] != true) {
+          throw StateError(
+            paymentErrorMessage(
+              data['message'],
+              'Sesi pembayaran gagal dibuat',
+            ),
+          );
+        }
+
+        final rawUrl = data['redirect_url'];
+        url = PaymentResumePolicy.validSandboxUrl(
+          rawUrl is String ? rawUrl : null,
         );
       }
 
-      final url = PaymentResumePolicy.validSandboxUrl(
-        payment?.midtransRedirectUrl,
-      );
       if (url == null) {
         throw StateError('URL Midtrans Sandbox tidak valid');
       }
@@ -231,28 +300,39 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
       );
       if (!opened) throw StateError('Browser pembayaran gagal dibuka');
 
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Melanjutkan pembayaran transaksi #$id. '
-            'Kembali ke riwayat dan tarik ke bawah untuk memeriksa status.',
-          ),
-        ),
-      );
-    } catch (error) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Tidak bisa melanjutkan pembayaran #$id: $error'),
-          backgroundColor: Colors.red,
-          duration: const Duration(seconds: 6),
-        ),
-      );
       await _loadOrders();
+      if (mounted) {
+        _showMessage(
+          'Transaksi #$id dibuka di Midtrans. Kembali ke halaman ini '
+          'untuk memperbarui status setelah pembayaran.',
+        );
+      }
+    } catch (error) {
+      await _loadOrders();
+      if (mounted) {
+        _showMessage(
+          paymentErrorMessage(
+            error,
+            'Pembayaran transaksi #$id tidak dapat dilanjutkan. '
+            'Periksa detail pesanan.',
+          ),
+          isError: true,
+        );
+      }
     } finally {
       if (mounted) setState(() => _payingTransactionId = null);
     }
+  }
+
+  void _showMessage(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: isError ? Colors.red : null,
+        duration: const Duration(seconds: 6),
+      ),
+    );
   }
 
   @override
@@ -552,9 +632,13 @@ class _OrderHistoryScreenState extends State<OrderHistoryScreen>
               const SizedBox(height: 20),
               _detailRow('Transaksi', '#${tx.transaksiId ?? '-'}'),
               _detailRow('Total', _money(tx.totalHarga)),
+              _detailRow('Status', _statusLabel(order)),
               _detailRow('Status pesanan', tx.status),
               _detailRow('Pembayaran', pay?.statusPembayaran ?? 'Belum tersedia'),
               _detailRow('Metode', tx.metodePembayaran ?? '-'),
+              if (tx.alamatPengiriman != null &&
+                  tx.alamatPengiriman!.trim().isNotEmpty)
+                _detailRow('Alamat', tx.alamatPengiriman!),
               if (pay?.midtransStatus != null)
                 _detailRow('Midtrans', pay!.midtransStatus!),
               if (tx.tanggalDibuat != null)

@@ -1,6 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bookcycle/models/payment_model.dart';
 import 'package:bookcycle/models/transaction_model.dart';
+import 'package:bookcycle/utils/payment_error_message.dart';
 import 'package:bookcycle/utils/payment_resume_policy.dart';
 
 void main() {
@@ -81,6 +82,20 @@ void main() {
         payment: payment(id: 9),
       ),
       isFalse,
+    );
+  });
+
+  test('Pesan error backend disaring sebelum ditampilkan', () {
+    expect(
+      paymentErrorMessage(
+        'FunctionsException: server_key=abc service_role=xyz',
+        'Pesan aman',
+      ),
+      'Pesan aman',
+    );
+    expect(
+      paymentErrorMessage('buku sedang direservasi', 'Pesan aman'),
+      'Salah satu buku sedang dipesan pengguna lain.',
     );
   });
 
