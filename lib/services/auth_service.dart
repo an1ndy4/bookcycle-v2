@@ -136,12 +136,13 @@ class AuthService {
 
   Future<void> forgotPassword(String email) async {
     try {
-      // Untuk Flutter Web, arahkan kembali ke origin aplikasi.
-      // Parameter flow=recovery dipakai main.dart untuk membuka
-      // ResetPasswordScreen setelah Supabase memulihkan sesi.
-      final String? redirectTo = kIsWeb
+      // Web kembali ke origin aplikasi dan menggunakan penanda flow=recovery.
+      // Android/iOS kembali langsung ke aplikasi melalui custom URL scheme.
+      // Scheme ini harus didaftarkan di AndroidManifest.xml, Info.plist,
+      // dan Supabase Dashboard > Authentication > URL Configuration.
+      final String redirectTo = kIsWeb
           ? '${Uri.base.origin}/?flow=recovery'
-          : null;
+          : 'com.example.bookcycle://auth-callback';
 
       await _client.auth.resetPasswordForEmail(
         email.trim(),

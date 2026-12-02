@@ -197,10 +197,11 @@ class _LoginScreenState extends State<LoginScreen> {
     });
 
     try {
-      // Untuk Flutter Web, pengguna akan kembali
-      // ke alamat localhost yang sedang digunakan.
-      final String? redirectUrl =
-          kIsWeb ? '${Uri.base.origin}/' : null;
+      // Web kembali ke origin browser. Android/iOS memakai callback
+      // custom scheme yang diproses oleh AppLinks di main.dart.
+      final String redirectUrl = kIsWeb
+          ? '${Uri.base.origin}/'
+          : 'com.example.bookcycle://auth-callback';
 
       final success = await _supabase.auth.signInWithOAuth(
         OAuthProvider.google,

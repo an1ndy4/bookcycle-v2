@@ -12,3 +12,18 @@ Changed files:
 
 No pubspec dependency changes are required.
 The main Flutter source is the root lib/ directory. Do not replace it with ios/lib/.
+
+BookCycle mobile password recovery patch
+
+Changed files:
+- lib/services/auth_service.dart
+- lib/main.dart
+- android/app/src/main/AndroidManifest.xml
+- ios/Runner/Info.plist
+- RESET_PASSWORD_MOBILE_FIX.md
+
+Important:
+- The active Flutter source is the root lib/ directory beside pubspec.yaml.
+- Add `com.example.bookcycle://auth-callback` to Supabase Dashboard > Authentication > URL Configuration > Redirect URLs.
+- Do not remove existing web redirect URLs.
+- Rebuild/reinstall the Android app after applying the manifest change.

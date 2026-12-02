@@ -219,7 +219,10 @@ class _ResetPasswordScreenState
                   IconButton(
                     onPressed: _isSaving
                         ? null
-                        : () => Navigator.pop(context),
+                        : () => Navigator.of(context).pushNamedAndRemoveUntil(
+                              '/login',
+                              (route) => false,
+                            ),
                     padding: EdgeInsets.zero,
                     alignment: Alignment.centerLeft,
                     icon: const Icon(
