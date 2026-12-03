@@ -3,14 +3,12 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'package:camera/camera.dart' as cam;
 
 class SellBookScreen extends StatefulWidget {
   final bool initialIsExchange;
 
-  const SellBookScreen({
-    super.key,
-    this.initialIsExchange = false,
-  });
+  const SellBookScreen({super.key, this.initialIsExchange = false});
 
   @override
   State<SellBookScreen> createState() => _SellBookScreenState();
@@ -28,8 +26,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
   // Input yang digunakan bersama oleh tab Jual dan Tukar.
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _authorController = TextEditingController();
-  final TextEditingController _descriptionController =
-      TextEditingController();
+  final TextEditingController _descriptionController = TextEditingController();
 
   // Input khusus masing-masing tab.
   final TextEditingController _priceController = TextEditingController();
@@ -61,11 +58,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
     'Lainnya',
   ];
 
-  final List<String> _conditions = const [
-    'Baru',
-    'Bekas Layak',
-    'Bekas Cukup',
-  ];
+  final List<String> _conditions = const ['Baru', 'Bekas Layak', 'Bekas Cukup'];
 
   @override
   void dispose() {
@@ -110,6 +103,49 @@ class _SellBookScreenState extends State<SellBookScreen> {
     }
   }
 
+  // =========================================================
+  // BUKA KAMERA LANGSUNG
+  // =========================================================
+  Future<void> _openCamera() async {
+    try {
+      final cameras = await cam.availableCameras();
+
+      if (cameras.isEmpty) {
+        throw Exception('Kamera tidak ditemukan.');
+      }
+
+      if (!mounted) return;
+
+      final Uint8List? capturedBytes = await showDialog<Uint8List>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => CameraCaptureDialog(camera: cameras.first),
+      );
+
+      if (capturedBytes == null || !mounted) return;
+
+      final image = XFile.fromData(
+        capturedBytes,
+        name: 'book_camera_${DateTime.now().millisecondsSinceEpoch}.jpg',
+        mimeType: 'image/jpeg',
+      );
+
+      setState(() {
+        _bookImage = image;
+        _bookImageBytes = capturedBytes;
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Gagal membuka kamera: $e'),
+          backgroundColor: Colors.red,
+        ),
+      );
+    }
+  }
+
   void _showImageSourceDialog() {
     showModalBottomSheet<void>(
       context: context,
@@ -136,7 +172,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
               title: const Text('Ambil dari Kamera'),
               onTap: () {
                 Navigator.pop(sheetContext);
-                _pickImage(ImageSource.camera);
+                _openCamera();
               },
             ),
             ListTile(
@@ -159,9 +195,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
   // Mengembalikan path dan URL agar file dapat dibersihkan jika
   // penyimpanan data buku ke database gagal.
   // =========================================================
-  Future<Map<String, String>> _uploadImageToSupabase(
-    XFile imageFile,
-  ) async {
+  Future<Map<String, String>> _uploadImageToSupabase(XFile imageFile) async {
     final authUser = _supabase.auth.currentUser;
     if (authUser == null) {
       throw Exception('Silakan login terlebih dahulu.');
@@ -176,7 +210,9 @@ class _SellBookScreenState extends State<SellBookScreen> {
     final String filePath = 'books/$fileName';
     final Uint8List bytes = await imageFile.readAsBytes();
 
-    await _supabase.storage.from('book-images').uploadBinary(
+    await _supabase.storage
+        .from('book-images')
+        .uploadBinary(
           filePath,
           bytes,
           fileOptions: FileOptions(
@@ -332,9 +368,9 @@ class _SellBookScreenState extends State<SellBookScreen> {
       // Hapus foto dari Storage jika insert database gagal.
       if (uploadedImagePath != null) {
         try {
-          await _supabase.storage
-              .from('book-images')
-              .remove([uploadedImagePath]);
+          await _supabase.storage.from('book-images').remove([
+            uploadedImagePath,
+          ]);
         } catch (cleanupError) {
           debugPrint('Gagal membersihkan foto: $cleanupError');
         }
@@ -580,10 +616,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
             ? Stack(
                 fit: StackFit.expand,
                 children: [
-                  Image.memory(
-                    _bookImageBytes!,
-                    fit: BoxFit.cover,
-                  ),
+                  Image.memory(_bookImageBytes!, fit: BoxFit.cover),
                   Positioned(
                     right: 8,
                     bottom: 8,
@@ -618,11 +651,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
             : Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  const Icon(
-                    Icons.camera_alt_rounded,
-                    color: _green,
-                    size: 25,
-                  ),
+                  const Icon(Icons.camera_alt_rounded, color: _green, size: 25),
                   const SizedBox(height: 4),
                   const Text(
                     'Tambah Foto Buku',
@@ -635,10 +664,7 @@ class _SellBookScreenState extends State<SellBookScreen> {
                   const SizedBox(height: 2),
                   Text(
                     'Unggah foto sampul buku',
-                    style: TextStyle(
-                      color: Colors.grey.shade600,
-                      fontSize: 8,
-                    ),
+                    style: TextStyle(color: Colors.grey.shade600, fontSize: 8),
                   ),
                 ],
               ),
@@ -663,28 +689,16 @@ class _SellBookScreenState extends State<SellBookScreen> {
     );
   }
 
-  InputDecoration _inputDecoration({
-    required String hint,
-    String? prefixText,
-  }) {
+  InputDecoration _inputDecoration({required String hint, String? prefixText}) {
     return InputDecoration(
       hintText: hint,
       prefixText: prefixText,
-      hintStyle: const TextStyle(
-        color: Color(0xFFA6B0BC),
-        fontSize: 10,
-      ),
-      prefixStyle: const TextStyle(
-        color: Color(0xFF6F7B87),
-        fontSize: 10,
-      ),
+      hintStyle: const TextStyle(color: Color(0xFFA6B0BC), fontSize: 10),
+      prefixStyle: const TextStyle(color: Color(0xFF6F7B87), fontSize: 10),
       isDense: true,
       filled: true,
       fillColor: Colors.white,
-      contentPadding: const EdgeInsets.symmetric(
-        horizontal: 11,
-        vertical: 10,
-      ),
+      contentPadding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
       errorStyle: const TextStyle(fontSize: 9, height: 1.1),
       border: OutlineInputBorder(
         borderRadius: BorderRadius.circular(8),
@@ -727,14 +741,8 @@ class _SellBookScreenState extends State<SellBookScreen> {
           controller: controller,
           enabled: !_isUploading,
           keyboardType: isNumber ? TextInputType.number : TextInputType.text,
-          style: const TextStyle(
-            color: Color(0xFF344054),
-            fontSize: 10,
-          ),
-          decoration: _inputDecoration(
-            hint: hint,
-            prefixText: prefixText,
-          ),
+          style: const TextStyle(color: Color(0xFF344054), fontSize: 10),
+          decoration: _inputDecoration(hint: hint, prefixText: prefixText),
           validator: (value) {
             if (value == null || value.trim().isEmpty) {
               return '$label wajib diisi';
@@ -768,17 +776,12 @@ class _SellBookScreenState extends State<SellBookScreen> {
             color: _navy,
             size: 18,
           ),
-          style: const TextStyle(
-            color: Color(0xFF344054),
-            fontSize: 10,
-          ),
+          style: const TextStyle(color: Color(0xFF344054), fontSize: 10),
           decoration: _inputDecoration(hint: hint),
           items: items
               .map(
-                (item) => DropdownMenuItem<String>(
-                  value: item,
-                  child: Text(item),
-                ),
+                (item) =>
+                    DropdownMenuItem<String>(value: item, child: Text(item)),
               )
               .toList(),
           onChanged: _isUploading ? null : onChanged,
@@ -806,19 +809,137 @@ class _SellBookScreenState extends State<SellBookScreen> {
           enabled: !_isUploading,
           minLines: 2,
           maxLines: 3,
-          style: const TextStyle(
-            color: Color(0xFF344054),
-            fontSize: 10,
-          ),
-          decoration: _inputDecoration(
-            hint: 'Tambahkan deskripsi buku',
-          ).copyWith(
-            alignLabelWithHint: true,
-            contentPadding: const EdgeInsets.symmetric(
-              horizontal: 11,
-              vertical: 9,
-            ),
-          ),
+          style: const TextStyle(color: Color(0xFF344054), fontSize: 10),
+          decoration: _inputDecoration(hint: 'Tambahkan deskripsi buku')
+              .copyWith(
+                alignLabelWithHint: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 9,
+                ),
+              ),
+        ),
+      ],
+    );
+  }
+}
+
+// =========================================================
+// DIALOG KAMERA
+// =========================================================
+class CameraCaptureDialog extends StatefulWidget {
+  final cam.CameraDescription camera;
+
+  const CameraCaptureDialog({super.key, required this.camera});
+
+  @override
+  State<CameraCaptureDialog> createState() => _CameraCaptureDialogState();
+}
+
+class _CameraCaptureDialogState extends State<CameraCaptureDialog> {
+  cam.CameraController? _controller;
+  bool _loading = true;
+  String? _error;
+  bool _takingPicture = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _initializeCamera();
+  }
+
+  Future<void> _initializeCamera() async {
+    try {
+      final controller = cam.CameraController(
+        widget.camera,
+        cam.ResolutionPreset.medium,
+        enableAudio: false,
+      );
+
+      await controller.initialize();
+
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+
+      setState(() {
+        _controller = controller;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _takePicture() async {
+    final controller = _controller;
+
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _takingPicture) {
+      return;
+    }
+
+    setState(() => _takingPicture = true);
+
+    try {
+      final image = await controller.takePicture();
+      final bytes = await image.readAsBytes();
+
+      if (!mounted) return;
+
+      Navigator.of(context).pop(bytes);
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _error = 'Gagal mengambil foto: $e';
+        _takingPicture = false;
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Ambil Foto Buku'),
+      content: SizedBox(
+        width: 480,
+        child: _loading
+            ? const SizedBox(
+                height: 200,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            : _error != null
+            ? Text(_error!)
+            : AspectRatio(
+                aspectRatio: _controller!.value.aspectRatio,
+                child: cam.CameraPreview(_controller!),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _takingPicture ? null : () => Navigator.of(context).pop(),
+          child: const Text('Batal'),
+        ),
+        ElevatedButton.icon(
+          onPressed: (_loading || _error != null || _takingPicture)
+              ? null
+              : _takePicture,
+          icon: const Icon(Icons.camera_alt),
+          label: const Text('Ambil Foto'),
         ),
       ],
     );
